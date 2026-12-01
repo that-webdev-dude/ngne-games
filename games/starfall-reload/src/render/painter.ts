@@ -29,16 +29,6 @@ export interface ShapeOptions {
     screen?: boolean;
 }
 
-/**
- * Half-pixel bias for an odd integer size, a workaround for NGNE 0.4.0, which snapped odd sizes
- * from floor(centre) and even sizes from round(centre) (https://github.com/that-webdev-dude/ngne/issues/64).
- * NGNE 0.5.0 snaps both from round(centre), so on 0.5.0 the bias moves odd sizes one pixel when
- * the centre's fractional part is 0.5 or more. Removed by that-webdev-dude/ngne-games#17.
- */
-function oddBias(size: number): number {
-    return Number.isInteger(size) && size % 2 !== 0 ? 0.5 : 0;
-}
-
 /** Thin drawing facade over one NGNE frame and the packed atlas. Centre-anchored, like NGNE. */
 export class Painter {
     frame!: Frame;
@@ -48,14 +38,11 @@ export class Painter {
     }
 
     region(r: Region, x: number, y: number, o: SpriteOptions = {}): void {
-        const width = r.w * (o.sx ?? 1),
-            height = r.h * (o.sy ?? 1);
-        const straight = !o.rotation;
         this.frame.sprite({
-            x: straight ? x - oddBias(width) : x,
-            y: straight ? y - oddBias(height) : y,
-            width,
-            height,
+            x,
+            y,
+            width: r.w * (o.sx ?? 1),
+            height: r.h * (o.sy ?? 1),
             texture: this.atlas.id,
             u: r.u,
             v: r.v,
@@ -77,7 +64,7 @@ export class Painter {
     rect(x: number, y: number, w: number, h: number, color: number, o: ShapeOptions = {}): void {
         if (w <= 0 || h <= 0) return;
         const r = this.atlas.get("px");
-        this.frame.sprite({ x: x + w / 2 - oddBias(w), y: y + h / 2 - oddBias(h), width: w, height: h, texture: this.atlas.id, u: r.u + r.uw * 0.25, v: r.v + r.vh * 0.25, uw: r.uw * 0.5, vh: r.vh * 0.5, color, alpha: o.alpha ?? 1, layer: o.layer ?? 0, screen: o.screen ?? false });
+        this.frame.sprite({ x: x + w / 2, y: y + h / 2, width: w, height: h, texture: this.atlas.id, u: r.u + r.uw * 0.25, v: r.v + r.vh * 0.25, uw: r.uw * 0.5, vh: r.vh * 0.5, color, alpha: o.alpha ?? 1, layer: o.layer ?? 0, screen: o.screen ?? false });
     }
 
     /** Line segment of thickness `t` (rotated quad). */
