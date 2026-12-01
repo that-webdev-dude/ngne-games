@@ -30,10 +30,10 @@ export interface ShapeOptions {
 }
 
 /**
- * Half-pixel bias for an odd integer size. With pixelSnap, NGNE rounds a quad's corner, so an odd
- * size lands on floor(centre) and an even size on round(centre); the bias puts odd sizes on
- * round(centre) too, so parts that share a centre stay aligned while they move.
- * Reported as https://github.com/that-webdev-dude/ngne/issues/64.
+ * Half-pixel bias for an odd integer size, a workaround for NGNE 0.4.0, which snapped odd sizes
+ * from floor(centre) and even sizes from round(centre) (https://github.com/that-webdev-dude/ngne/issues/64).
+ * NGNE 0.5.0 snaps both from round(centre), so on 0.5.0 the bias moves odd sizes one pixel when
+ * the centre's fractional part is 0.5 or more. Removed by that-webdev-dude/ngne-games#17.
  */
 function oddBias(size: number): number {
     return Number.isInteger(size) && size % 2 !== 0 ? 0.5 : 0;
