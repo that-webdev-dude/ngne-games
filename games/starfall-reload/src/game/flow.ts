@@ -3,6 +3,7 @@ import { PLAYER, RANK, SCORE } from "../config/tuning.ts";
 import { Bullet, Enemy, Ship } from "../ecs/components.ts";
 import { insertScore, placeFor, saveScores, saveSettings, type ScoreEntry, type Settings } from "../services/storage.ts";
 import { banner, cue, newArea, newRun, type Run, type Sim } from "../sim/context.ts";
+import { beginTick } from "../sim/motion.ts";
 import { spawnPlayer } from "../sim/player.ts";
 import { addScoreRaw } from "../sim/rules.ts";
 import { stepPlay } from "../sim/step.ts";
@@ -140,7 +141,35 @@ function playerOut(sim: Sim): boolean {
 /** Advances the cabinet by one tick. */
 export function updateFlow(sim: Sim, flow: Flow, dt: number): void {
     flow.t += dt;
-    const input = sim.input;
+    // Modes that do not step play still draw the world: settle its poses so every render alpha
+    // draws the same frame. Play continues from them, as `stepPlay` takes the same snapshot.
+    beginTick(sim);
+    toggleSettings(flow, sim.input);
+    // Only play in progress pauses; a blur on another screen would otherwise pause the next game.
+    if (flow.mode !== "play" || flow.demo) flow.autoPause = false;
+
+    switch (flow.mode) {
+        case "attract":
+            return updateAttract(sim, flow, dt);
+        case "play":
+            return updatePlay(sim, flow, dt);
+        case "paused":
+            return updatePaused(sim, flow);
+        case "continue":
+            return updateContinue(sim, flow, dt);
+        case "clear":
+            return updateClear(sim, flow, dt);
+        case "ending":
+            return updateEnding(sim, flow, dt);
+        case "gameover":
+            return updateGameOver(sim, flow, dt);
+        case "entry":
+            return updateEntry(sim, flow);
+    }
+}
+
+/** Mute and CRT toggles work on every screen. */
+function toggleSettings(flow: Flow, input: Sim["input"]): void {
     if (input.mutePressed) {
         flow.settings.muted = !flow.settings.muted;
         saveSettings(flow.settings);
@@ -149,113 +178,108 @@ export function updateFlow(sim: Sim, flow: Flow, dt: number): void {
         flow.settings.crt = !flow.settings.crt;
         saveSettings(flow.settings);
     }
-    // Only play in progress pauses; a blur on another screen would otherwise pause the next game.
-    if (flow.mode !== "play" || flow.demo) flow.autoPause = false;
+}
 
-    switch (flow.mode) {
-        case "attract": {
-            sim.area.distance += 30 * dt;
-            sim.time += dt;
-            flow.page = Math.floor(flow.t / 7) % 3;
-            if (input.confirmPressed && flow.t > 0.4) startGame(sim, flow);
-            else if (flow.t > 21) startDemo(sim, flow);
-            return;
-        }
-        case "play": {
-            flow.introT += dt;
-            if (flow.demo) {
-                if (input.confirmPressed) return startGame(sim, flow);
-                stepPlay(sim, dt, true);
-                if (flow.t > 32 || sim.run.lives < PLAYER.lives || sim.area.done) toAttract(sim, flow);
-                return;
-            }
-            if (input.pausePressed || flow.autoPause) {
-                flow.autoPause = false;
-                setMode(flow, "paused");
-                sim.feedback.cues.push("pause");
-                return;
-            }
-            stepPlay(sim, dt, true);
-            if (sim.area.done) beginTally(sim, flow);
-            else if (playerOut(sim)) {
-                if (sim.run.credits > 0) {
-                    setMode(flow, "continue");
-                    flow.count = CONTINUE_SECONDS;
-                    sim.feedback.music = "stop";
-                } else gameOver(sim, flow);
-            }
-            return;
-        }
-        case "paused": {
-            const items = pauseItems(sim.run);
-            if (input.upPressed) flow.menu = (flow.menu + items.length - 1) % items.length;
-            if (input.downPressed) flow.menu = (flow.menu + 1) % items.length;
-            if (input.upPressed || input.downPressed) sim.feedback.cues.push("menuMove");
-            if (input.pausePressed && flow.t > 0.1) {
-                flow.mode = "play";
-                return;
-            }
-            if (input.confirmPressed && flow.t > 0.1) {
-                sim.feedback.cues.push("menuSelect");
-                const choice = items[flow.menu] ?? "RESUME";
-                if (choice === "RESUME") flow.mode = "play";
-                else if (choice.startsWith("RESTART")) useCredit(sim, flow);
-                else toAttract(sim, flow);
-            }
-            return;
-        }
-        case "continue": {
-            // The world keeps drifting behind the countdown.
-            stepPlay(sim, dt, false, false);
-            const before = Math.ceil(flow.count);
-            flow.count -= dt * (input.bombPressed || input.backPressed ? 6 : 1);
-            if (Math.ceil(flow.count) !== before) sim.feedback.cues.push("menuMove");
-            if (input.startPressed && flow.t > 0.5) useCredit(sim, flow);
-            else if (flow.count <= 0) gameOver(sim, flow);
-            return;
-        }
-        case "clear": {
-            // Victory lap: the ship can fly and fire, but cannot be hit or spend bombs.
-            sim.input.bombPressed = false;
-            sim.input.shiftPressed = false;
-            if (sim.player) sim.world.write(sim.player, Ship, "invuln", 1);
-            stepPlay(sim, dt, true, false);
-            const shown = Math.min(flow.tally.length, Math.floor(flow.t / TALLY_STEP));
-            while (flow.tallyShown < shown) {
-                const line = flow.tally[flow.tallyShown]!;
-                if (line.value > 0 && addScoreRaw(sim.run, line.value)) cue(sim, "extend");
-                flow.tallyShown++;
-                cue(sim, "menuSelect");
-            }
-            const ready = flow.t > flow.tally.length * TALLY_STEP + 2.2;
-            if ((ready && input.confirmPressed) || flow.t > flow.tally.length * TALLY_STEP + 6) {
-                const next = sim.run.area + 1;
-                if (next < AREAS.length) beginArea(sim, flow, next);
-                else {
-                    flow.allClear = true;
-                    clearWorld(sim);
-                    sim.feedback.music = "title";
-                    setMode(flow, "ending");
-                }
-            }
-            return;
-        }
-        case "ending": {
-            sim.area.distance += 40 * dt;
-            sim.time += dt;
-            if ((input.confirmPressed && flow.t > 4) || flow.t > 26) finishRun(sim, flow);
-            return;
-        }
-        case "gameover": {
-            stepPlay(sim, dt, false, false);
-            if ((input.confirmPressed && flow.t > 1.5) || flow.t > 5) finishRun(sim, flow);
-            return;
-        }
-        case "entry": {
-            updateEntry(sim, flow, dt);
-            return;
+function updateAttract(sim: Sim, flow: Flow, dt: number): void {
+    sim.area.distance += 30 * dt;
+    sim.time += dt;
+    flow.page = Math.floor(flow.t / 7) % 3;
+    if (sim.input.confirmPressed && flow.t > 0.4) startGame(sim, flow);
+    else if (flow.t > 21) startDemo(sim, flow);
+}
+
+function updatePlay(sim: Sim, flow: Flow, dt: number): void {
+    flow.introT += dt;
+    if (flow.demo) return updateDemo(sim, flow, dt);
+    if (sim.input.pausePressed || flow.autoPause) {
+        flow.autoPause = false;
+        setMode(flow, "paused");
+        sim.feedback.cues.push("pause");
+        return;
+    }
+    stepPlay(sim, dt, true);
+    if (sim.area.done) beginTally(sim, flow);
+    else if (playerOut(sim)) {
+        if (sim.run.credits > 0) {
+            setMode(flow, "continue");
+            flow.count = CONTINUE_SECONDS;
+            sim.feedback.music = "stop";
+        } else gameOver(sim, flow);
+    }
+}
+
+/** Attract-mode demo sortie: a key press starts a real game; a miss, the clear or time ends it. */
+function updateDemo(sim: Sim, flow: Flow, dt: number): void {
+    if (sim.input.confirmPressed) return startGame(sim, flow);
+    stepPlay(sim, dt, true);
+    if (flow.t > 32 || sim.run.lives < PLAYER.lives || sim.area.done) toAttract(sim, flow);
+}
+
+function updatePaused(sim: Sim, flow: Flow): void {
+    const input = sim.input;
+    const items = pauseItems(sim.run);
+    if (input.upPressed) flow.menu = (flow.menu + items.length - 1) % items.length;
+    if (input.downPressed) flow.menu = (flow.menu + 1) % items.length;
+    if (input.upPressed || input.downPressed) sim.feedback.cues.push("menuMove");
+    if (input.pausePressed && flow.t > 0.1) {
+        flow.mode = "play";
+        return;
+    }
+    if (input.confirmPressed && flow.t > 0.1) {
+        sim.feedback.cues.push("menuSelect");
+        const choice = items[flow.menu] ?? "RESUME";
+        if (choice === "RESUME") flow.mode = "play";
+        else if (choice.startsWith("RESTART")) useCredit(sim, flow);
+        else toAttract(sim, flow);
+    }
+}
+
+function updateContinue(sim: Sim, flow: Flow, dt: number): void {
+    const input = sim.input;
+    // The world keeps drifting behind the countdown.
+    stepPlay(sim, dt, false, false);
+    const before = Math.ceil(flow.count);
+    flow.count -= dt * (input.bombPressed || input.backPressed ? 6 : 1);
+    if (Math.ceil(flow.count) !== before) sim.feedback.cues.push("menuMove");
+    if (input.startPressed && flow.t > 0.5) useCredit(sim, flow);
+    else if (flow.count <= 0) gameOver(sim, flow);
+}
+
+function updateClear(sim: Sim, flow: Flow, dt: number): void {
+    // Victory lap: the ship can fly and fire, but cannot be hit or spend bombs.
+    sim.input.bombPressed = false;
+    sim.input.shiftPressed = false;
+    if (sim.player) sim.world.write(sim.player, Ship, "invuln", 1);
+    stepPlay(sim, dt, true, false);
+    const shown = Math.min(flow.tally.length, Math.floor(flow.t / TALLY_STEP));
+    while (flow.tallyShown < shown) {
+        const line = flow.tally[flow.tallyShown]!;
+        if (line.value > 0 && addScoreRaw(sim.run, line.value)) cue(sim, "extend");
+        flow.tallyShown++;
+        cue(sim, "menuSelect");
+    }
+    const ready = flow.t > flow.tally.length * TALLY_STEP + 2.2;
+    if ((ready && sim.input.confirmPressed) || flow.t > flow.tally.length * TALLY_STEP + 6) {
+        const next = sim.run.area + 1;
+        if (next < AREAS.length) beginArea(sim, flow, next);
+        else {
+            flow.allClear = true;
+            clearWorld(sim);
+            sim.feedback.music = "title";
+            setMode(flow, "ending");
         }
     }
+}
+
+function updateEnding(sim: Sim, flow: Flow, dt: number): void {
+    sim.area.distance += 40 * dt;
+    sim.time += dt;
+    if ((sim.input.confirmPressed && flow.t > 4) || flow.t > 26) finishRun(sim, flow);
+}
+
+function updateGameOver(sim: Sim, flow: Flow, dt: number): void {
+    stepPlay(sim, dt, false, false);
+    if ((sim.input.confirmPressed && flow.t > 1.5) || flow.t > 5) finishRun(sim, flow);
 }
 
 function beginTally(sim: Sim, flow: Flow): void {
@@ -292,15 +316,27 @@ function finishRun(sim: Sim, flow: Flow): void {
     } else toAttract(sim, flow);
 }
 
-function updateEntry(sim: Sim, flow: Flow, dt: number): void {
+type Entry = NonNullable<Flow["entry"]>;
+
+function updateEntry(sim: Sim, flow: Flow): void {
     const entry = flow.entry;
     if (!entry) return toAttract(sim, flow);
     const input = sim.input;
-    void dt;
     if (entry.done) {
         if (flow.t > 2.2 || (input.confirmPressed && flow.t > 0.6)) toAttract(sim, flow);
         return;
     }
+    editEntry(sim, entry);
+    if (input.confirmPressed || flow.t > 30) {
+        sim.feedback.cues.push("menuSelect");
+        if (entry.cursor < 2 && flow.t <= 30) entry.cursor++;
+        else saveEntry(sim, flow, entry);
+    }
+}
+
+/** Letter and cursor changes; both directions start from the letter as it was this tick. */
+function editEntry(sim: Sim, entry: Entry): void {
+    const input = sim.input;
     const n = ENTRY_CHARS.length;
     const letter = entry.letters[entry.cursor]!;
     if (input.upPressed || input.rightPressed) {
@@ -315,19 +351,16 @@ function updateEntry(sim: Sim, flow: Flow, dt: number): void {
         entry.cursor--;
         sim.feedback.cues.push("menuMove");
     }
-    if (input.confirmPressed || flow.t > 30) {
-        sim.feedback.cues.push("menuSelect");
-        if (entry.cursor < 2 && flow.t <= 30) entry.cursor++;
-        else {
-            const name = entry.letters.map((i) => ENTRY_CHARS[i]).join("");
-            flow.scores = insertScore(flow.scores, { name, score: sim.run.score, area: flow.allClear ? 4 : sim.run.area + 1 });
-            saveScores(flow.scores);
-            flow.lastEntryPlace = entry.place;
-            entry.done = true;
-            flow.t = 0;
-            cue(sim, "extend");
-        }
-    }
+}
+
+function saveEntry(sim: Sim, flow: Flow, entry: Entry): void {
+    const name = entry.letters.map((i) => ENTRY_CHARS[i]).join("");
+    flow.scores = insertScore(flow.scores, { name, score: sim.run.score, area: flow.allClear ? 4 : sim.run.area + 1 });
+    saveScores(flow.scores);
+    flow.lastEntryPlace = entry.place;
+    entry.done = true;
+    flow.t = 0;
+    cue(sim, "extend");
 }
 
 function startDemo(sim: Sim, flow: Flow): void {
